@@ -1,0 +1,4 @@
+project_id = "inj-exports"
+
+[functions.store]
+verify_jwt = false
