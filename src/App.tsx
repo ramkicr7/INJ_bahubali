@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import {
   ArrowRight,
   ArrowUpRight,
@@ -149,6 +149,9 @@ function App() {
     : <Storefront />;
 }
 
+const preCheckoutPack = { id: 'calcium-booster-cart', label: 'Single pack', pack_size: null, price: 999, mrp: 1599, inventory: null };
+const productName = 'INJ Calcium Booster';
+
 function Storefront() {
   const [language, setLanguage] = useState<Language>(() => { const saved = localStorage.getItem('inj-language') as Language; return ['EN','தமிழ்','हिन्दी','te','ml','kn'].includes(saved) ? saved : 'EN'; });
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
@@ -197,9 +200,11 @@ function Storefront() {
   const contact = settings.contact as Contact | undefined;
   const media = settings.media as { founder?: string; lifestyle?: string; preparation?: string } | undefined;
   const mediaUrl = (value?: string) => value && (/^https:\/\//.test(value) || /^\/(?!\/)/.test(value)) ? value : undefined;
-  const variants = product?.product_variants ?? [];
+  const checkoutEnabled = Boolean(commerce?.enabled && commerce.seller);
+  const onlineSales = checkoutEnabled && product?.availability === 'available';
+  const variants = checkoutEnabled ? (product?.product_variants ?? []) : [preCheckoutPack];
   const pack = variants.find((variant) => variant.id === variantId) ?? variants.find((variant) => variant.price && variant.inventory) ?? variants[0];
-  const purchasable = Boolean(commerce?.enabled && commerce.seller && product?.availability === 'available' &&
+  const purchasable = !checkoutEnabled || Boolean(onlineSales &&
     (pack?.price ?? 0) > 0 && (pack?.inventory ?? 0) > 0);
   const publishedGallery = (product?.product_images ?? []).filter(({ image_url }) => mediaUrl(image_url)).map(({ image_url, alt_text }, index) => ({
     src: image_url, alt: alt_text || 'INJ Calcium Booster', label: alt_text || 'Product photo ' + (index + 1),
@@ -230,10 +235,11 @@ function Storefront() {
     /^(?:\d{8}|\d{12,14})$/.test(entry.number),
   ) : [];
   const registrationNotes = typeof regulatory?.details === 'string' ? regulatory.details.trim() : '';
-  const cart = useMemo(() => cartItems.flatMap((item) => {
-    const variant = product?.product_variants.find((option) => option.id === item.id);
+  const cart = cartItems.flatMap((item) => {
+    const variant = item.id === preCheckoutPack.id ? preCheckoutPack : product?.product_variants.find((option) => option.id === item.id);
     return variant?.price ? [{ ...item, variant }] : [];
-  }), [cartItems, product]);
+  });
+  const cartCanCheckout = onlineSales && cart.length > 0 && cart.every(({ id, quantity, variant }) => id !== preCheckoutPack.id && quantity <= (variant.inventory ?? 0));
   const cartCount = cart.reduce((total, item) => total + item.quantity, 0);
   const cartSubtotal = cart.reduce((total, item) => total + item.quantity * (item.variant.price ?? 0), 0);
   const overlayOpen = isCartOpen || isCheckoutOpen || Boolean(activeCategory || policy) || isImageZoomOpen;
@@ -287,7 +293,7 @@ function Storefront() {
     document.documentElement.lang = code;
   }, [language, code]);
   useEffect(() => {
-    const target = document.getElementById('hero-purchase');
+    const target = document.getElementById('purchase');
     if (!target || !('IntersectionObserver' in window)) return;
     const observer = new IntersectionObserver(([entry]) => setSticky(!entry.isIntersecting && entry.boundingClientRect.bottom < 80), { rootMargin: '-80px 0px 0px 0px' });
     observer.observe(target);
@@ -357,21 +363,24 @@ function Storefront() {
     setIsCheckoutOpen(true);
   };
 
-  const buy = (immediate: boolean, amount = quantity) => {
+  const quantityLimit = Math.min(pack?.inventory ?? (checkoutEnabled ? 0 : 99), 99);
+  const orderQuantity = Math.min(quantity, Math.max(1, quantityLimit));
+
+  const buy = (immediate: boolean) => {
     if (!pack || !purchasable) { openRetailEnquiry(); return; }
-    const count = Math.min(pack.inventory ?? 1, amount);
-    if (immediate) { startCheckout([{ id: pack.id, quantity: count }]); return; }
+    const count = orderQuantity;
+    if (immediate && onlineSales) { startCheckout([{ id: pack.id, quantity: count }]); return; }
     track('AddToCart', { value: count * pack.price!, currency: 'INR', quantity: count });
     setCartItems((items) => {
       const current = items.find((line) => line.id === pack.id);
-      const next = Math.min(99, pack.inventory ?? 1, (current?.quantity ?? 0) + count);
+      const next = Math.min(99, pack.inventory ?? quantityLimit, (current?.quantity ?? 0) + count);
       return [...items.filter((line) => line.id !== pack.id), { id: pack.id, quantity: next }];
     });
     setIsCartOpen(true);
   };
 
   const updateCartQuantity = (id: string, change: number) => {
-    const limit = variants.find((option) => option.id === id)?.inventory ?? 0;
+    const limit = id === preCheckoutPack.id ? 99 : product?.product_variants.find((option) => option.id === id)?.inventory ?? 0;
     setCartItems((items) => items.flatMap((item) => {
       if (item.id !== id) return [item];
       const next = item.quantity + change;
@@ -394,25 +403,50 @@ function Storefront() {
     } catch { setEnquiryStatus('error'); }
   };
 
-  const purchaseControls = purchasable && pack ? <>
-    <div className="purchase-price">{money(pack.price!)} {pack.mrp && pack.mrp > pack.price! ? <del>{money(pack.mrp)}</del> : null}</div>
-    <div className="purchase-controls">
-      {variants.length > 1 ? <label>{t('Pack')} <select value={pack.id} onChange={(event) => { setVariantId(event.target.value); setQuantity(1); }}>
-        {variants.map((variant) => <option key={variant.id} value={variant.id}>{variant.label}{variant.pack_size ? ' · ' + variant.pack_size : ''}</option>)}
-      </select></label> : <span>{pack.pack_size || pack.label}</span>}
-      <label>{t('Quantity')} <input type="number" min={1} max={Math.min(pack.inventory ?? 1, 99)} value={quantity}
-        onChange={(event) => setQuantity(Math.max(1, Math.min(pack.inventory ?? 1, 99, Number(event.target.value) || 1)))} /></label>
+  const purchaseLabel = purchasable ? t(onlineSales ? "Buy now" : "Shop now") : t(copy.enquire);
+  const purchaseControls = <>
+    {variants.length > 1 && <fieldset className="pack-options">
+      <legend>{t('Choose a pack')}</legend>
+      <div className="pack-grid">
+        {variants.map((variant) => <label className="pack-option" key={variant.id}>
+          <input type="radio" name="product-pack" checked={pack?.id === variant.id}
+            onChange={() => { setVariantId(variant.id); setQuantity(1); }} />
+          <span><strong>{variant.label}</strong>{variant.pack_size && variant.pack_size !== variant.label && <small>{variant.pack_size}</small>}</span>
+          {onlineSales && (variant.price ?? 0) > 0 && <small>{(variant.inventory ?? 0) > 0 ? money(variant.price!) : t('Out of stock')}</small>}
+        </label>)}
+      </div>
+    </fieldset>}
+    <div className="purchase-summary">
+      <div>
+        {variants.length === 1 && pack && <div className="purchase-pack-label">{pack.pack_size || pack.label}</div>}
+        <div className="purchase-price" aria-live="polite">
+          {purchasable && pack ? <>
+            {money(pack.price!)}
+            {(pack.mrp ?? 0) > pack.price! && <del>{money(pack.mrp!)}</del>}
+          </> : onlineSales && pack?.price && quantityLimit === 0 ? t('Out of stock') : t('Price on request')}
+        </div>
+        {purchasable && <span className="purchase-status"><Check size={12} />{t(onlineSales ? 'In stock' : 'Available to add to cart')}</span>}
+      </div>
+      {purchasable && <div className="purchase-quantity" role="group" aria-label={t('Quantity')}>
+        <span>{t('Quantity')}</span>
+        <div className="quantity-stepper">
+          <button type="button" aria-label={t('Decrease quantity')} disabled={orderQuantity <= 1}
+            onClick={() => setQuantity(orderQuantity - 1)}><Minus size={16} /></button>
+          <output>{orderQuantity}</output>
+          <button type="button" aria-label={t('Increase quantity')} disabled={orderQuantity >= quantityLimit}
+            onClick={() => setQuantity(orderQuantity + 1)}><Plus size={16} /></button>
+        </div>
+      </div>}
     </div>
-    <div className="purchase-controls"><button className="button button-dark" onClick={() => buy(false)}>{t('Add to cart')}</button>
-      <button className="button button-dark" onClick={() => buy(true)}>{t('Buy now')} <ArrowUpRight size={16} /></button></div>
-    <span className="purchase-status">{t('In stock')}</span>
-  </> : <>
-    {variants.length > 1 && <label>{t('Pack')} <select value={pack?.id} onChange={(event) => { setVariantId(event.target.value); setQuantity(1); }}>
-      {variants.map((variant) => <option key={variant.id} value={variant.id}>{variant.label}</option>)}
-    </select></label>}
-    <div className="purchase-controls"><button className="button button-dark" onClick={openRetailEnquiry}>{t(copy.enquire)} <ArrowUpRight size={17} /></button></div>
+    <div className="purchase-actions">
+      {purchasable && <button type="button" className={onlineSales ? "button purchase-secondary" : "button purchase-primary"} onClick={() => buy(false)}>
+        <ShoppingBag size={16} /> {t('Add to cart')}
+      </button>}
+      {(!purchasable || onlineSales) && <button type="button" className="button purchase-primary" onClick={() => buy(true)}>
+        {purchasable ? t('Buy now') : t(copy.enquire)} <ArrowUpRight size={16} />
+      </button>}
+    </div>
   </>;
-
   return (
     <LazyMotion features={domAnimation}><div className="min-h-screen">
       <div className="announcement-bar">
@@ -443,11 +477,11 @@ function Storefront() {
                 {([["te", "తెలుగు"], ["ml", "മലയാളം"], ["kn", "ಕನ್ನಡ"]] as const).filter(([id]) => languages.has(id) || language === id).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
               </select>
             </label>
-            <button className="icon-button" onClick={() => setIsCartOpen(true)} aria-label={`Open cart with ${cartCount} items`}>
-              <ShoppingBag size={19} strokeWidth={1.8} />
+            <button className="icon-button header-cart" onClick={() => setIsCartOpen(true)} aria-label={`Open cart with ${cartCount} items`}>
+              <ShoppingBag size={16} strokeWidth={1.8} /><span>{t("Cart")}</span>
               {cartCount > 0 && <span className="cart-count">{cartCount}</span>}
             </button>
-            <button className="button button-dark header-buy" onClick={() => buy(true)}>{purchasable ? t("Buy now") : t(copy.enquire)} <ArrowUpRight size={16} /></button>
+            <button className="button button-dark header-buy" onClick={() => purchasable ? scrollTo('purchase') : openRetailEnquiry()}>{purchaseLabel} <ArrowUpRight size={16} /></button>
             <button className="icon-button lg:hidden" onClick={() => setIsMobileMenuOpen((open) => !open)} aria-label="Toggle menu" aria-expanded={isMobileMenuOpen}>
               {isMobileMenuOpen ? <X size={21} /> : <Menu size={21} />}
             </button>
@@ -464,7 +498,7 @@ function Storefront() {
             {navItems.map(([label, id]) => (
               <button key={id} onClick={() => scrollTo(id)}>{t(label)}<ChevronRight size={16} /></button>
             ))}
-            <button className="mobile-buy" onClick={() => { buy(true); setIsMobileMenuOpen(false); }}>{purchasable ? t("Buy now") : t(copy.enquire)} <ArrowUpRight size={16} /></button>
+            <button className="mobile-buy" onClick={() => { if (purchasable) scrollTo('purchase'); else openRetailEnquiry(); setIsMobileMenuOpen(false); }}>{purchaseLabel} <ArrowUpRight size={16} /></button>
           </nav>
         )}
       </header>
@@ -472,13 +506,13 @@ function Storefront() {
       <main>
         <section id="home" className="hero-section section-anchor">
           <div className="page-shell hero-grid">
-            <div id="purchase" aria-hidden="true" />
+
             <m.div className="hero-copy" initial={reduceMotion ? false : { y: 8 }} animate={{ y: 0 }} transition={{ duration: 0.25 }}>
               <div className="eyebrow"><span className="eyebrow-line" />{t(copy.eyebrow)}</div>
-              <h1>{product?.name || 'INJ Calcium Booster'}</h1>
+              <h1>{product?.name || productName}</h1>
               <p className="hero-kicker">{t(copy.headline)}</p>
               <p className="body-lead">{product?.description ? t(product.description) : t(copy.support)}</p>
-              <div id="hero-purchase">{purchaseControls}</div>
+              <div id="purchase" className="purchase-panel section-anchor">{purchaseControls}</div>
               <button className="text-link" onClick={() => scrollTo('ingredients')}>{t(copy.explore)} <ArrowRight size={16} /></button>
             </m.div>
             <div className="product-gallery" role="region" aria-label="INJ Calcium Booster product gallery"
@@ -677,20 +711,20 @@ function Storefront() {
       </footer>
       {policy && <Drawer title={t(policy.title)} onClose={() => setPolicy(undefined)}><div className="drawer-content whitespace-pre-wrap">{t(policy.body)}</div></Drawer>}
       {!overlayOpen && !consent && <div className="privacy-notice" aria-label="Privacy preferences"><p>{t("Allow optional campaign attribution and analytics?")}</p><button onClick={() => setPrivacy('no')}>Decline</button><button onClick={() => setPrivacy('yes')}>Allow</button></div>}
-      {!overlayOpen && consent && sticky && <div className="mobile-purchase-bar"><div><small>{t("INJ Calcium Booster")}</small><strong>{purchasable && pack?.price ? money(pack.price)  : t('Price on request')}</strong></div>
+      {!overlayOpen && consent && sticky && <div className="mobile-purchase-bar"><div><small>{t("INJ Calcium Booster")}</small><strong>{purchasable && pack?.price ? money(pack.price * orderQuantity) : t('Price on request')}</strong></div>
         {purchasable && <button onClick={() => buy(false)}>{t('Add to cart')}</button>}
-        <button onClick={() => buy(true)}>{purchasable ? t('Buy now') : t(copy.enquire)}</button></div>}
+        {(!purchasable || onlineSales) && <button onClick={() => buy(true)}>{purchaseLabel}</button>}</div>}
 
       {isCartOpen && <Drawer title="Your cart" onClose={() => setIsCartOpen(false)}><div className="drawer-content">
         {cart.length === 0 ? <div className="empty-drawer"><ShoppingBag size={28} strokeWidth={1.2} /><h3>{t("Your cart is empty")}</h3><button className="text-link" onClick={() => { setIsCartOpen(false); scrollTo('home'); }}>See product options <ArrowRight size={15} /></button></div>
           : <>{cart.map((item) => <div className="cart-item" key={item.id}>
             <div className="cart-item-image">{publishedGallery[0] ? <img src={publishedGallery[0].src} alt="" /> : <Leaf size={20} />}</div>
-            <div><strong>{product?.name}</strong><small>{item.variant.label} · {money(item.variant.price!)}</small>
+            <div><strong>{product?.name || productName}</strong><small>{item.variant.label} · {money(item.variant.price!)}</small>
               <div className="cart-qty"><button aria-label="Decrease quantity" onClick={() => updateCartQuantity(item.id, -1)}><Minus size={13} /></button>
                 <span>{item.quantity}</span><button aria-label="Increase quantity" onClick={() => updateCartQuantity(item.id, 1)}><Plus size={13} /></button></div></div>
             <button className="remove-cart" aria-label="Remove item" onClick={() => setCartItems((items) => items.filter((line) => line.id !== item.id))}><X size={16} /></button>
-          </div>)}<div className="checkout-summary"><div><strong>{t("Subtotal")}</strong><strong>{money(cartSubtotal)}</strong></div><p>{t("Shipping and discounts are calculated at checkout.")}</p></div>
-          {commerce?.enabled && <button className="button button-dark drawer-cta" onClick={() => startCheckout(cart.map(({ id, quantity }) => ({ id, quantity })), true)}>Proceed to checkout <ArrowRight size={16} /></button>}</>}
+          </div>)}<div className="checkout-summary"><div><strong>{t("Subtotal")}</strong><strong>{money(cartSubtotal)}</strong></div><p>{t(cartCanCheckout ? "Shipping and discounts are calculated at checkout." : checkoutEnabled ? "Review cart quantities and add currently available packs to check out." : "Online checkout is coming soon.")}</p></div>
+          {cartCanCheckout && <button className="button button-dark drawer-cta" onClick={() => startCheckout(cart.map(({ id, quantity }) => ({ id, quantity })), true)}>Proceed to checkout <ArrowRight size={16} /></button>}</>}
       </div></Drawer>}
       {isCheckoutOpen && <Drawer title={t('Checkout & order status')} onClose={() => { setIsCheckoutOpen(false); setCheckoutLines([]); }}>
         <Suspense fallback={<p className="drawer-content" role="status">{t("Loading checkout…")}</p>}><Checkout lines={checkoutLines} commerce={commerce} t={t} onConfirmed={(order, currentCheckout) => {
